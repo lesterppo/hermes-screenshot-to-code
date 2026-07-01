@@ -120,24 +120,35 @@ def call_gemini_with_retry(
     model: str,
     session_file: str | None = None,
     new_session: bool = False,
+    prefer_browser: str | None = None,
     timeout: int = 300,
 ) -> dict:
     """Call gemini-cli with retry + account fallback.
 
-    Attempt 1: Firefox (cyc236ha)
-    Attempt 3: secondary browser
-    Returns {"ok": bool, "content": str|None, "error": str|None}
+    When prefer_browser is set (e.g. from a prior pass), ONLY that browser
+    is used (with retries) — critical for session continuity across passes.
+
+    Without prefer_browser, falls back through: firefox → firefox retry → chrome.
+
+    Returns {"ok": bool, "content": str|None, "error": str|None, "browser": str}
     """
-    accounts = [
-        {"browser": "firefox", "label": "primary"},
-        {"browser": "firefox", "label": "primary (retry)"},
-        {"browser": "chrome",  "label": "secondary"},
-    ]
+    if prefer_browser:
+        # Session continuity mode — only use the specified browser
+        browsers = [
+            {"browser": prefer_browser, "label": f"{prefer_browser} (retry 1)"},
+            {"browser": prefer_browser, "label": f"{prefer_browser} (retry 2)"},
+        ]
+    else:
+        browsers = [
+            {"browser": "firefox", "label": "primary"},
+            {"browser": "firefox", "label": "primary (retry)"},
+            {"browser": "chrome",  "label": "secondary"},
+        ]
 
     out_tmp = tempfile.NamedTemporaryFile(suffix=".md", delete=False)
     out_tmp.close()
 
-    for attempt, acct in enumerate(accounts):
+    for attempt, acct in enumerate(browsers):
         if attempt > 0:
             time.sleep(5)
 
@@ -146,7 +157,7 @@ def call_gemini_with_retry(
 
         if session_file:
             cmd.extend(["-c", session_file])
-        if new_session and attempt == 0:
+        if new_session:
             cmd.append("--new")
 
         for img in image_paths:
@@ -157,34 +168,39 @@ def call_gemini_with_retry(
             content = _parse_gemini_output(stdout, out_tmp.name)
 
             if content and content.strip():
-                return {"ok": True, "content": content, "error": None}
+                return {
+                    "ok": True, "content": content, "error": None,
+                    "browser": acct["browser"],
+                }
 
-            # Empty response — might be rate-limit or auth expiry
             if "1097" in (stderr or "") or "AUTH" in (stderr or "").upper():
-                continue  # try next account
+                continue
             if not content or not content.strip():
-                continue  # empty response, retry
+                continue
 
-            return {"ok": True, "content": content, "error": None}
+            return {
+                "ok": True, "content": content, "error": None,
+                "browser": acct["browser"],
+            }
 
         except subprocess.TimeoutExpired:
-            continue  # timeout → retry with next account
+            continue
         except Exception as e:
-            if attempt == len(accounts) - 1:
+            if attempt == len(browsers) - 1:
                 os.unlink(out_tmp.name)
-                return {"ok": False, "content": None, "error": str(e)}
+                return {"ok": False, "content": None, "error": str(e), "browser": None}
             continue
 
     os.unlink(out_tmp.name)
-    return {"ok": False, "content": None, "error": "all 3 attempts exhausted"}
+    return {"ok": False, "content": None, "error": "all attempts exhausted", "browser": None}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Two-pass pipeline
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def pass1_analyze(image_paths: list[str], session_file: str) -> dict | None:
-    """Pass 1: analyze screenshot structure. Returns parsed JSON or None."""
+def pass1_analyze(image_paths: list[str], session_file: str) -> tuple[dict | None, str | None]:
+    """Pass 1: analyze screenshot structure. Returns (parsed_json, browser_used)."""
     result = call_gemini_with_retry(
         prompt=ANALYSIS_PROMPT,
         image_paths=image_paths,
@@ -194,7 +210,7 @@ def pass1_analyze(image_paths: list[str], session_file: str) -> dict | None:
         timeout=120,
     )
     if not result["ok"] or not result["content"]:
-        return None
+        return None, result.get("browser")
 
     content = result["content"].strip()
     if content.startswith("```"):
@@ -202,15 +218,15 @@ def pass1_analyze(image_paths: list[str], session_file: str) -> dict | None:
         content = re.sub(r"\n?```\s*$", "", content)
 
     try:
-        return json.loads(content)
+        return json.loads(content), result["browser"]
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", content, re.DOTALL)
         if match:
             try:
-                return json.loads(match.group(0))
+                return json.loads(match.group(0)), result["browser"]
             except json.JSONDecodeError:
                 pass
-    return None
+    return None, result.get("browser")
 
 
 def pass2_generate(
@@ -219,6 +235,7 @@ def pass2_generate(
     model: str,
     stack: str,
     session_file: str | None,
+    prefer_browser: str | None = None,
 ) -> dict:
     """Pass 2: generate code with structured analysis as context."""
     analysis_text = json.dumps(analysis, indent=2)
@@ -229,6 +246,7 @@ def pass2_generate(
         model=model,
         session_file=session_file,
         new_session=False,
+        prefer_browser=prefer_browser,
         timeout=300,
     )
 
@@ -238,21 +256,25 @@ def pass2_parallel(
     image_paths: list[str],
     stack: str,
     session_file: str,
+    prefer_browser: str | None = None,
 ) -> tuple[str | None, str]:
     """Run pro and flash in parallel, pick the better result.
 
     Returns (html_content, model_used).
     Quality heuristic: more semantic HTML elements = more complete output.
+    Both models use the SAME browser for session continuity.
     """
     results: dict[str, str | None] = {}
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {
             "pro": pool.submit(
-                pass2_generate, analysis, image_paths, "pro", stack, session_file
+                pass2_generate, analysis, image_paths, "pro", stack,
+                session_file, prefer_browser
             ),
             "flash": pool.submit(
-                pass2_generate, analysis, image_paths, "flash", stack, session_file
+                pass2_generate, analysis, image_paths, "flash", stack,
+                session_file, prefer_browser
             ),
         }
 
@@ -304,6 +326,7 @@ def refine_code(
     image_paths: list[str],
     model: str,
     session_file: str,
+    prefer_browser: str | None = None,
 ) -> dict:
     """Refine existing code via multi-turn Gemini session."""
     prompt = REFINE_PROMPT.format(instruction=instruction)
@@ -313,6 +336,7 @@ def refine_code(
         model=model,
         session_file=session_file,
         new_session=False,
+        prefer_browser=prefer_browser,
         timeout=300,
     )
 
@@ -380,9 +404,10 @@ def main():
     # ── SINGLE MODEL ──
     elif args.model:
         print(f"[s2c] Single model: {model}", file=sys.stderr)
-        analysis = pass1_analyze(image_paths, session_file="")
+        analysis, browser = pass1_analyze(image_paths, session_file="")
         if analysis:
-            result = pass2_generate(analysis, image_paths, model, args.stack, session_file=None)
+            result = pass2_generate(analysis, image_paths, model, args.stack,
+                                    session_file=None, prefer_browser=browser)
         else:
             print("[s2c] Analysis failed, falling back to direct generation", file=sys.stderr)
             prompt = CODE_PROMPT.format(analysis="(not available — analyze from screenshot)", stack=STACKS[args.stack])
@@ -401,24 +426,26 @@ def main():
         ).name
 
         print(f"[s2c] Pass 1: analyzing screenshot...", file=sys.stderr)
-        analysis = pass1_analyze(image_paths, session_file)
+        analysis, browser = pass1_analyze(image_paths, session_file)
 
         if analysis:
             layout = analysis.get("layout", "")[:80]
             n_colors = len(analysis.get("colors", {}))
-            print(f"[s2c] Analysis: {layout}... ({n_colors} colors)", file=sys.stderr)
+            print(f"[s2c] Analysis: {layout}... ({n_colors} colors, browser={browser})", file=sys.stderr)
 
             if args.no_parallel:
-                print(f"[s2c] Pass 2: generating with pro...", file=sys.stderr)
-                result = pass2_generate(analysis, image_paths, "pro", args.stack, session_file)
+                print(f"[s2c] Pass 2: generating with pro (same session)...", file=sys.stderr)
+                result = pass2_generate(analysis, image_paths, "pro", args.stack,
+                                        session_file, prefer_browser=browser)
                 if not result["ok"]:
                     print(json.dumps({"ok": False, "error": result["error"]}))
                     sys.exit(1)
                 html = clean_html(result["content"])
                 used_model = "pro"
             else:
-                print(f"[s2c] Pass 2: generating (pro + flash in parallel)...", file=sys.stderr)
-                html, used_model = pass2_parallel(analysis, image_paths, args.stack, session_file)
+                print(f"[s2c] Pass 2: generating (pro + flash, same session)...", file=sys.stderr)
+                html, used_model = pass2_parallel(analysis, image_paths, args.stack,
+                                                  session_file, prefer_browser=browser)
                 if not html:
                     print(json.dumps({"ok": False, "error": "both models failed"}))
                     sys.exit(1)
