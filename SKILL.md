@@ -160,9 +160,12 @@ Default runs both in parallel and picks the winner. Use `-m flash` for speed,
 ## Retry & Fallback
 
 The CLI retries across 3 attempts on failure:
-1. Firefox (cyc236ha account)
-2. Firefox retry after 5s wait
-3. Chrome (ppoppo2051 account) as last resort
+1. Primary browser (Firefox)
+2. Primary browser retry after 5s wait
+3. Secondary browser (Chrome) as last resort
+
+For multi-pass pipelines, the winning browser is locked in — subsequent
+passes retry on the SAME browser to preserve session continuity.
 
 Returns error only after all three are exhausted. Handles rate limits (1097),
 AUTH_EXPIRED, timeouts, and empty responses transparently.
